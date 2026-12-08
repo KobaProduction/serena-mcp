@@ -1,0 +1,44 @@
+services:
+  serena-engine:
+    image: koba-serena-mcp:local
+    build:
+      context: .
+      dockerfile: Dockerfile.briareus
+    init: true
+    mem_limit: ${SERENA_MEMORY_LIMIT:-3g}
+    restart: unless-stopped
+    stop_grace_period: 35s
+    user: "1000:1000"
+    cap_drop: [ALL]
+    security_opt: [no-new-privileges:true]
+    healthcheck:
+      test: ["CMD", "/opt/serena/.venv/bin/python", "-m", "serena.managed_engine", "--check"]
+      interval: 5s
+      timeout: 3s
+      retries: 20
+      start_period: 10s
+    networks: [briareus-private]
+    environment:
+      SERVER_MOUNT_PATH: ${SERVER_MOUNT_PATH:-/workspace}
+      SERENA_STATE_VOLUME: "${SERENA_STATE_VOLUME:?}"
+      SERENA_STATE_ROOT: /var/lib/briareus/serena
+      SERENA_MAX_PROCESSES: ${SERENA_MAX_PROCESSES:-0}
+      TZ: ${TZ:-Europe/Moscow}
+    volumes:
+      - type: volume
+        source: workspace
+        target: ${SERVER_MOUNT_PATH:-/workspace}
+      - type: volume
+        source: serena-state
+        target: /var/lib/briareus/serena
+networks:
+  briareus-private:
+    external: true
+    name: briareus-v1-${DEPLOYMENT_ENVIRONMENT:?}-private
+volumes:
+  serena-state:
+    external: true
+    name: ${SERENA_STATE_VOLUME}
+  workspace:
+    external: true
+    name: briareus-v1-${DEPLOYMENT_ENVIRONMENT:?}-workspace

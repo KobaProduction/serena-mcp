@@ -13,6 +13,11 @@
 </div>
 <br>
 
+> **KobaProduction integration:** This fork also ships a private, multi-project Serena
+> runtime compatible with the Briareus Rust Hand. A single container manages
+> isolated per-project `stdio` processes without exposing a second public MCP
+> endpoint. See the [runtime owner, tests and safe cutover procedure](ops/serena/README.md).
+> Upstream Serena and its normal entrypoints remain available unchanged.
 
 * Serena provides essential **semantic code retrieval, editing, refactoring and debugging tools** that are akin to an IDE's capabilities,
   operating at the symbol level and exploiting relational structure.

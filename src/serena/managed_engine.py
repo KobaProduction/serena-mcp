@@ -1,0 +1,425 @@
+"""Private multi-project stdio manager for the KobaProduction Serena fork.
+
+No MCP tools or agent authorization are implemented here. Only the Rust Hand,
+with access to the private state volume and the same Unix UID, may open a
+fixed catalog/project session. Closing the transport closes its entire group.
+"""
+
+from __future__ import annotations
+
+import argparse
+import asyncio
+import fcntl
+import json
+import os
+import re
+import signal
+import socket
+import stat
+import struct
+import tempfile
+import uuid
+from contextlib import suppress
+from dataclasses import dataclass
+from pathlib import Path
+from typing import cast
+
+MAX_HEADER = 8192
+MAX_MESSAGE = 16 * 1024 * 1024
+SOCKET_NAME = ".engine.sock"
+PROJECT_ID = re.compile(r"[a-z][a-z0-9_-]{0,62}\Z")
+SESSION_ID = re.compile(r"[0-9a-f]{32}\Z")
+
+
+class Rejected(Exception):
+    """Fixed, safe pre-dispatch rejection code."""
+
+
+def protected(path: Path, *, sticky: bool = False) -> bool:
+    info = path.lstat()
+    return (
+        not stat.S_ISLNK(info.st_mode) and info.st_uid == 0 and (bool(info.st_mode & stat.S_ISVTX) if sticky else not info.st_mode & 0o022)
+    )
+
+
+def configure(workspace: Path, home: Path, required: bool) -> bool:
+    source = workspace / "toolchains/serena/serena_config.yml"
+    if not source.is_file():
+        if required:
+            raise Rejected("tools_unprovisioned")
+        return False
+    if not protected(workspace, sticky=True) or not all(
+        protected(path)
+        for path in (
+            workspace / "toolchains",
+            workspace / "toolchains/bin",
+            workspace / "toolchains/serena",
+            source,
+        )
+    ):
+        raise Rejected("tools_unprotected")
+    fd, temporary = tempfile.mkstemp(prefix=".config-", dir=home)
+    try:
+        with os.fdopen(fd, "wb") as target, source.open("rb") as original:
+            data = original.read(1024 * 1024 + 1)
+            if len(data) > 1024 * 1024:
+                raise RuntimeError("operator config too large")
+            target.write(data)
+        os.replace(temporary, home / "serena_config.yml")
+    finally:
+        if os.path.exists(temporary):
+            os.unlink(temporary)
+    return True
+
+
+@dataclass
+class Session:
+    project_id: str
+    folder: Path | None
+    closed: asyncio.Event
+    cleanup_failed: bool = False
+
+
+class Engine:
+    def __init__(self, workspace: Path, state: Path, command: Path, limit: int) -> None:
+        self.workspace = workspace.resolve(strict=True)
+        self.state = state.resolve(strict=True)
+        if not command.is_absolute() or not command.is_file() or not os.access(command, os.X_OK):
+            raise RuntimeError("Serena executable unavailable")
+        self.command = command
+        self.limit = limit
+        self.sessions: dict[str, Session] = {}
+        self.handlers: set[asyncio.Task[None]] = set()
+        self.instance = uuid.uuid4().hex
+        self.closing = False
+        self.ready = asyncio.Event()
+
+    def project(self, project: object) -> tuple[str, Path | None]:
+        if project is None:
+            return ".catalog", None
+        if not isinstance(project, dict) or set(project) != {"project_id", "folder"}:
+            raise Rejected("invalid_project")
+        selected = cast(dict[str, object], project)
+        pid, raw_folder = selected["project_id"], selected["folder"]
+        if not isinstance(pid, str) or not PROJECT_ID.fullmatch(pid):
+            raise Rejected("invalid_project")
+        if not isinstance(raw_folder, str) or not raw_folder or len(raw_folder) > 4096:
+            raise Rejected("invalid_project")
+        try:
+            folder = (self.workspace / raw_folder).resolve(strict=True)
+        except (OSError, RuntimeError) as exc:
+            raise Rejected("invalid_folder") from exc
+        if not folder.is_relative_to(self.workspace) or not folder.is_dir():
+            raise Rejected("invalid_folder")
+        return pid, folder
+
+    def admit(self, request: dict[str, object]) -> tuple[str, Session]:
+        if set(request) != {"v", "op", "session", "project"}:
+            raise Rejected("invalid_request")
+        sid = request["session"]
+        if not isinstance(sid, str) or not SESSION_ID.fullmatch(sid):
+            raise Rejected("invalid_request")
+        pid, folder = self.project(request["project"])
+        if (
+            self.closing
+            or sid in self.sessions
+            or any(s.project_id == pid or (folder is not None and s.folder == folder) for s in self.sessions.values())
+        ):
+            raise Rejected("busy")
+        if folder is not None and self.limit and sum(s.folder is not None for s in self.sessions.values()) >= self.limit:
+            raise Rejected("busy")
+        session = Session(pid, folder, asyncio.Event())
+        self.sessions[sid] = session
+        return sid, session
+
+    def launch_args(self, session: Session) -> tuple[list[str], dict[str, str]]:
+        home = self.state / session.project_id
+        home.mkdir(mode=0o700, exist_ok=True)
+        if home.is_symlink() or home.resolve(strict=True).parent != self.state:
+            raise RuntimeError("invalid private home")
+        home.chmod(0o700)
+        provisioned = configure(self.workspace, home, session.folder is not None)
+        path = os.environ.get("PATH", "/usr/local/bin:/usr/bin:/bin")
+        if provisioned:
+            path = str(self.workspace / "toolchains/bin") + ":" + path
+        args = [
+            str(self.command),
+            "start-mcp-server",
+            "--transport",
+            "stdio",
+            "--context",
+            "desktop-app",
+            "--agent-interface",
+            "tools",
+            "--enable-web-dashboard",
+            "false",
+        ]
+        if session.folder is not None:
+            args += ["--project", str(session.folder)]
+        env = {
+            "PATH": path,
+            "HOME": str(home),
+            "SERENA_HOME": str(home),
+            "SERENA_DOCKER": "1",
+            "GOTOOLCHAIN": "local",
+            "LANG": "C.UTF-8",
+            "PYTHONDONTWRITEBYTECODE": "1",
+            "PYTHONUNBUFFERED": "1",
+        }
+        return args, env
+
+    async def spawn(self, session: Session) -> asyncio.subprocess.Process:
+        args, env = self.launch_args(session)
+        # Shield spawn: if shutdown arrives during creation, reap the owned
+        # group before propagating cancellation.
+        pending = asyncio.create_task(
+            asyncio.create_subprocess_exec(
+                *args,
+                cwd=self.workspace,
+                env=env,
+                stdin=asyncio.subprocess.PIPE,
+                stdout=asyncio.subprocess.PIPE,
+                stderr=asyncio.subprocess.DEVNULL,
+                start_new_session=True,
+                limit=MAX_MESSAGE + 1,
+            )
+        )
+        try:
+            return await asyncio.shield(pending)
+        except asyncio.CancelledError:
+            child = await pending
+            await terminate(child)
+            raise
+
+    async def cleanup(
+        self,
+        sid: str,
+        session: Session,
+        child: asyncio.subprocess.Process | None,
+    ) -> None:
+        try:
+            if child is not None:
+                await terminate(child)
+        except (OSError, TimeoutError):
+            # A failed cleanup fences this project. A later request cannot
+            # reopen it while an earlier process may still own its files.
+            session.cleanup_failed = True
+        else:
+            self.sessions.pop(sid, None)
+        finally:
+            session.closed.set()
+
+    async def start_session(
+        self,
+        request: dict[str, object],
+        reader: asyncio.StreamReader,
+        writer: asyncio.StreamWriter,
+    ) -> None:
+        sid, session = self.admit(request)
+        child: asyncio.subprocess.Process | None = None
+        try:
+            child = await self.spawn(session)
+            await reply(writer, {"ok": True, "instance": self.instance})
+            # After admission the connection contains only upstream MCP frames.
+            # Do not send control errors or retry an operation on this stream.
+            with suppress(OSError, ValueError, TimeoutError):
+                await bridge(child, reader, writer)
+        finally:
+            await self.cleanup(sid, session, child)
+
+    async def dispatch(
+        self,
+        request: dict[str, object],
+        reader: asyncio.StreamReader,
+        writer: asyncio.StreamWriter,
+    ) -> None:
+        operation = request.get("op")
+        if operation == "health" and set(request) == {"v", "op"}:
+            await reply(writer, {"ok": not self.closing, "instance": self.instance})
+        elif operation == "wait" and set(request) == {"v", "op", "session"}:
+            waiting = request["session"]
+            if not isinstance(waiting, str) or not SESSION_ID.fullmatch(waiting):
+                raise Rejected("invalid_request")
+            current = self.sessions.get(waiting)
+            if current is not None:
+                await asyncio.wait_for(current.closed.wait(), 10)
+                if current.cleanup_failed:
+                    raise RuntimeError("engine cleanup failed")
+            await reply(writer, {"ok": True})
+        elif operation == "start":
+            await self.start_session(request, reader, writer)
+        else:
+            raise Rejected("invalid_request")
+
+    async def handle(self, reader: asyncio.StreamReader, writer: asyncio.StreamWriter) -> None:
+        task = asyncio.current_task()
+        assert task is not None
+        self.handlers.add(task)
+        try:
+            if not authorized_peer(writer):
+                return
+            request = await asyncio.wait_for(read_header(reader), 5)
+            await self.dispatch(request, reader, writer)
+        except Rejected as exc:
+            await safe_reply(writer, {"ok": False, "reason": str(exc)})
+        except (ValueError, UnicodeError, TypeError, asyncio.IncompleteReadError):
+            await safe_reply(writer, {"ok": False, "reason": "invalid_request"})
+        except (OSError, RuntimeError, TimeoutError):
+            await safe_reply(writer, {"ok": False, "reason": "engine_failure"})
+        finally:
+            writer.close()
+            with suppress(OSError, TimeoutError):
+                await asyncio.wait_for(writer.wait_closed(), 2)
+            self.handlers.discard(task)
+
+    async def serve(self, stop: asyncio.Event) -> None:
+        path = self.state / SOCKET_NAME
+        # A second engine cannot unlink a live socket or access the same homes.
+        lockfd = os.open(self.state / ".engine.lock", os.O_CREAT | os.O_RDWR | os.O_NOFOLLOW, 0o600)
+        try:
+            fcntl.flock(lockfd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            if path.exists() or path.is_symlink():
+                info = path.lstat()
+                if not stat.S_ISSOCK(info.st_mode) or info.st_uid != os.getuid():
+                    raise RuntimeError("unexpected engine socket entry")
+                path.unlink()
+            old_umask = os.umask(0o177)
+            try:
+                server = await asyncio.start_unix_server(
+                    self.handle,
+                    path=path,
+                    limit=MAX_MESSAGE + 1,
+                )
+                path.chmod(0o600)
+                self.ready.set()
+            finally:
+                os.umask(old_umask)
+            try:
+                async with server:
+                    await stop.wait()
+            finally:
+                self.closing = True
+                self.ready.clear()
+                tasks = list(self.handlers)
+                for task in tasks:
+                    task.cancel()
+                await asyncio.gather(*tasks, return_exceptions=True)
+                path.unlink(missing_ok=True)
+        finally:
+            os.close(lockfd)
+
+
+def authorized_peer(writer: asyncio.StreamWriter) -> bool:
+    peer = writer.get_extra_info("socket")
+    if peer is None:
+        return False
+    credentials = peer.getsockopt(socket.SOL_SOCKET, socket.SO_PEERCRED, 12)
+    return bool(struct.unpack("3i", credentials)[1] == os.getuid())
+
+
+async def read_header(reader: asyncio.StreamReader) -> dict[str, object]:
+    raw = bytearray()
+    for _ in range(MAX_HEADER):
+        byte = await reader.readexactly(1)
+        if byte == b"\n":
+            request = json.loads(raw)
+            if not isinstance(request, dict) or request.get("v") != 1:
+                raise Rejected("invalid_request")
+            return request
+        raw += byte
+    raise Rejected("invalid_request")
+
+
+async def terminate(child: asyncio.subprocess.Process) -> None:
+    with suppress(ProcessLookupError):
+        os.killpg(child.pid, signal.SIGKILL)
+    if child.stdin is not None:
+        child.stdin.close()
+    await asyncio.wait_for(child.wait(), 5)
+
+
+async def bridge(
+    child: asyncio.subprocess.Process,
+    reader: asyncio.StreamReader,
+    writer: asyncio.StreamWriter,
+) -> None:
+    assert child.stdin is not None and child.stdout is not None
+    pumps = [
+        asyncio.create_task(relay(reader, child.stdin)),
+        asyncio.create_task(relay(child.stdout, writer)),
+    ]
+    try:
+        # Either direction closing invalidates the session. No replay.
+        await asyncio.wait(pumps, return_when=asyncio.FIRST_COMPLETED)
+    finally:
+        for pump in pumps:
+            pump.cancel()
+        await asyncio.gather(*pumps, return_exceptions=True)
+
+
+async def relay(reader: asyncio.StreamReader, writer: asyncio.StreamWriter) -> None:
+    while line := await reader.readline():
+        if len(line) > MAX_MESSAGE or not line.endswith(b"\n"):
+            raise ValueError("invalid MCP frame")
+        writer.write(line)
+        await writer.drain()
+
+
+async def reply(writer: asyncio.StreamWriter, body: dict[str, object]) -> None:
+    writer.write(json.dumps(body, separators=(",", ":")).encode() + b"\n")
+    await asyncio.wait_for(writer.drain(), 5)
+
+
+async def safe_reply(writer: asyncio.StreamWriter, body: dict[str, object]) -> None:
+    with suppress(OSError, TimeoutError):
+        await reply(writer, body)
+
+
+async def check(state: Path) -> None:
+    reader, writer = await asyncio.wait_for(asyncio.open_unix_connection(state / SOCKET_NAME), 2)
+    try:
+        await reply(writer, {"v": 1, "op": "health"})
+        value = json.loads(await asyncio.wait_for(reader.readline(), 2))
+        if not isinstance(value, dict) or value.get("ok") is not True:
+            raise RuntimeError("engine not ready")
+    finally:
+        writer.close()
+        await writer.wait_closed()
+
+
+def build_engine(state: Path, command: Path) -> Engine:
+    limit = int(os.environ.get("SERENA_MAX_PROCESSES", "0"))
+    if not 0 <= limit <= 64:
+        raise RuntimeError("invalid engine process limit")
+    state.mkdir(parents=True, exist_ok=True)
+    info = state.lstat()
+    if stat.S_ISLNK(info.st_mode) or info.st_uid != os.getuid() or info.st_mode & 0o022:
+        raise RuntimeError("invalid engine state owner")
+    workspace = Path(os.environ.get("SERVER_MOUNT_PATH", "/workspace"))
+    return Engine(workspace, state, command, limit)
+
+
+async def main() -> None:
+    parser = argparse.ArgumentParser()
+    parser.add_argument("--check", action="store_true")
+    # Operator-controlled executable, never supplied by a Hand request.
+    parser.add_argument("--command", type=Path, default=Path("/opt/serena/.venv/bin/serena"))
+    args = parser.parse_args()
+    state = Path(os.environ.get("SERENA_STATE_ROOT", "/var/lib/briareus/serena"))
+    if args.check:
+        await check(state)
+        return
+    engine = await asyncio.to_thread(build_engine, state, args.command)
+    stop = asyncio.Event()
+    loop = asyncio.get_running_loop()
+    for sig in (signal.SIGTERM, signal.SIGINT):
+        loop.add_signal_handler(sig, stop.set)
+    await engine.serve(stop)
+
+
+if __name__ == "__main__":
+    try:
+        asyncio.run(main())
+    except (OSError, RuntimeError, ValueError, TimeoutError):
+        # Never log executable arguments, workspace paths, MCP frames or config.
+        raise SystemExit("Serena engine unavailable") from None

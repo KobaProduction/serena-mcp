@@ -1,0 +1,41 @@
+name: Briareus Managed Serena Runtime
+
+on:
+  push:
+    branches: [main]
+    paths:
+      - 'src/serena/managed_engine.py'
+      - 'ops/serena/**'
+      - 'test/managed_engine/**'
+      - 'Dockerfile.briareus*'
+      - 'docker-compose.briareus.yaml'
+      - 'docker-compose.coolify.yaml'
+      - 'pyproject.toml'
+      - 'uv.lock'
+      - '.github/workflows/briareus-managed-engine.yaml'
+  pull_request:
+    branches: [main]
+    paths:
+      - 'src/serena/managed_engine.py'
+      - 'ops/serena/**'
+      - 'test/managed_engine/**'
+      - 'Dockerfile.briareus*'
+      - 'docker-compose.briareus.yaml'
+      - 'docker-compose.coolify.yaml'
+      - 'pyproject.toml'
+      - 'uv.lock'
+      - '.github/workflows/briareus-managed-engine.yaml'
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  private-manager:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+      - name: Test real concurrent private project sessions
+        run: python3 -m unittest discover -s test/managed_engine -v
+      - name: Build independent frozen Serena runtime
+        run: docker build -f Dockerfile.briareus -t koba-serena-mcp:contract .

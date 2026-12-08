@@ -1,0 +1,14 @@
+# Restrict independent engine image to the audited Python package/lock.
+**
+!Dockerfile.briareus
+!pyproject.toml
+!uv.lock
+!README.md
+!LICENSE
+!LICENSES/
+!LICENSES/**
+!src/
+!src/**
+!ops/
+!ops/serena/
+!ops/serena/**

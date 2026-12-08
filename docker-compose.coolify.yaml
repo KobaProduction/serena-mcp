@@ -1,0 +1,53 @@
+# Private multi-project Serena owned by KobaProduction/serena-mcp.
+# The existing Coolify Destination and Serena state/workspace volumes are retained.
+---
+networks:
+  default: {}
+services:
+  serena-engine:
+    build:
+      context: "."
+      dockerfile: Dockerfile.briareus
+    cap_drop:
+      - ALL
+    environment:
+      SERENA_MAX_PROCESSES: "${SERENA_MAX_PROCESSES:-0}"
+      SERENA_STATE_ROOT: /var/lib/briareus/serena
+      SERENA_STATE_VOLUME: "${SERENA_STATE_VOLUME:?}"
+      SERVER_MOUNT_PATH: /workspace
+      TZ: "${TZ:-Europe/Moscow}"
+    healthcheck:
+      interval: 5s
+      retries: 20
+      start_period: 10s
+      test:
+        - CMD
+        - /opt/serena/.venv/bin/python
+        - -m
+        - serena.managed_engine
+        - "--check"
+      timeout: 3s
+    image: "koba-serena-mcp:local"
+    init: true
+    mem_limit: "${SERENA_MEMORY_LIMIT:-3g}"
+    networks:
+      - default
+    restart: unless-stopped
+    security_opt:
+      - "no-new-privileges:true"
+    stop_grace_period: 35s
+    user: "1000:1000"
+    volumes:
+      - source: workspace
+        target: /workspace
+        type: volume
+      - source: serena-state
+        target: /var/lib/briareus/serena
+        type: volume
+volumes:
+  serena-state:
+    external: true
+    name: "${SERENA_STATE_VOLUME}"
+  workspace:
+    external: true
+    name: "briareus-v1-${DEPLOYMENT_ENVIRONMENT}-workspace"
