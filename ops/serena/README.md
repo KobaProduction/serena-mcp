@@ -35,6 +35,15 @@ volume selector `SERENA_STATE_VOLUME` must be the same verified existing value
 on both applications. Workspace is writable only in this runtime; the Rust
 Hand mounts it read-only.
 
+For TypeScript, the protected Server toolchain is the authoritative dependency
+installation when the operator configures a global `ls_base_cmd`. An untrusted
+Git worktree does **not** need to be added to `trusted_project_path_patterns`:
+Serena pins its `tsserver` to the version-matched `typescript` package adjacent
+to the operator-provided `typescript-language-server`. A missing package or
+version mismatch fails closed instead of loading the worktree's own
+`node_modules`. The root-owned toolchain survives project-cache resets;
+Serena's private language-server state is not a second toolchain inventory.
+
 The existing registry `projects.json` is written solely by the Rust Hand. Each
 project's private Serena HOME is preserved in the same state volume; no data
 migration, new volume, second project registry, shared secret or public

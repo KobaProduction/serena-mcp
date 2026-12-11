@@ -3,6 +3,7 @@ Provides TypeScript specific instantiation of the LanguageServer class. Contains
 """
 # SPDX-License-Identifier: MIT
 
+import json
 import logging
 import os
 import re
@@ -10,6 +11,7 @@ import shutil
 import threading
 import time
 from collections.abc import Hashable
+from pathlib import Path
 from typing import Any
 
 from overrides import override
@@ -123,9 +125,8 @@ class TypeScriptLanguageServer(SolidLanguageServer):
         - indexing_start_grace: float, timeout in seconds to wait for tsserver to *start*
           reporting indexing progress before the first cross-file reference query (default: 5.0)
 
-    If the project is not trusted, tsserver is pinned to the TypeScript installation managed by SolidLSP
-    (see :meth:`_get_pinned_tsdk_path`); only a trusted project may have its own `node_modules/typescript`
-    loaded by typescript-language-server.
+    For untrusted projects, tsserver must use a version-verified TypeScript package managed by
+    SolidLSP or the operator-provided language server, never the project's own node_modules.
     """
 
     @classmethod
@@ -381,15 +382,50 @@ class TypeScriptLanguageServer(SolidLanguageServer):
 
     def _get_pinned_tsdk_path(self) -> str:
         """
-        :return: the path of the TypeScript ``lib`` directory to which tsserver is to be pinned, i.e. the
-            TypeScript installation that is managed by SolidLSP rather than provided by the project
+        :return: the managed TypeScript SDK path, or an explicitly configured language
+            server's adjacent, version-verified TypeScript package outside the project root.
         """
         install_dir = _get_install_dir(
             self._ls_resources_dir,
             self._custom_settings.get("typescript_version", DEFAULT_TYPESCRIPT_VERSION),
             self._custom_settings.get("typescript_language_server_version", DEFAULT_TYPESCRIPT_LANGUAGE_SERVER_VERSION),
         )
-        return os.path.join(install_dir, "node_modules", "typescript", "lib")
+        managed_sdk = os.path.join(install_dir, "node_modules", "typescript", "lib")
+        if os.path.isdir(managed_sdk):
+            return managed_sdk
+
+        # Operator-defined launch commands bypass SolidLSP dependency installation. Their
+        # adjacent packages are an appropriate pin only when both pinned versions are
+        # present and the resolved packages are outside the untrusted project tree.
+        command = self._custom_settings.get("ls_base_cmd")
+        executable = command[0] if isinstance(command, list) and command else self._custom_settings.get("ls_path")
+        if not isinstance(executable, str) or not os.path.isabs(executable):
+            return managed_sdk
+        launcher = Path(executable).resolve()
+        for package_root in launcher.parents:
+            if package_root.name != "typescript-language-server" or package_root.parent.name != "node_modules":
+                continue
+            node_modules = package_root.parent
+            sdk = node_modules / "typescript" / "lib"
+            project_root = Path(self.repository_root_path).resolve()
+            if package_root.resolve().is_relative_to(project_root) or sdk.resolve().is_relative_to(project_root):
+                break
+            if not (sdk / "tsserver.js").is_file():
+                break
+            versions = (
+                (node_modules / "typescript" / "package.json", self._custom_settings.get("typescript_version", DEFAULT_TYPESCRIPT_VERSION)),
+                (
+                    package_root / "package.json",
+                    self._custom_settings.get("typescript_language_server_version", DEFAULT_TYPESCRIPT_LANGUAGE_SERVER_VERSION),
+                ),
+            )
+            try:
+                if all(json.loads(package.read_text(encoding="utf-8")).get("version") == expected for package, expected in versions):
+                    return str(sdk)
+            except (OSError, ValueError, TypeError, AttributeError):
+                pass
+            break
+        return managed_sdk
 
     def _create_tsserver_initialization_options(self) -> dict[str, Any]:
         """
@@ -402,8 +438,8 @@ class TypeScriptLanguageServer(SolidLanguageServer):
         therefore be left unpinned.
 
         :return: the options to be added to ``initializationOptions`` (empty for a trusted project)
-        :raises SolidLSPException: if the project is untrusted and no managed TypeScript installation exists,
-            which is the case if the launch command is user-provided (``ls_path``/``ls_base_cmd``)
+        :raises SolidLSPException: if an untrusted project has neither a managed TypeScript installation
+            nor a verified matching SDK adjacent to the operator-configured language server
         """
         if self.config.is_project_trusted:
             return {}
@@ -411,10 +447,10 @@ class TypeScriptLanguageServer(SolidLanguageServer):
         if not os.path.isdir(tsdk_path):
             raise SolidLSPException(
                 f"Cannot pin tsserver for untrusted project {self.repository_root_path}: no TypeScript "
-                f"installation at {tsdk_path}. Refusing to continue without the pin, because the project's "
-                f"own node_modules/typescript would be executed instead. Either mark the project as trusted, "
-                f"or drop the 'ls_path'/'ls_base_cmd' setting for typescript so that the TypeScript "
-                f"installation is managed here."
+                f"installation at {tsdk_path} or alongside the configured language server. "
+                f"Refusing to run the project's own node_modules/typescript. Install matching TypeScript "
+                f"and typescript-language-server versions in the operator toolchain, use Serena-managed "
+                f"dependencies, or explicitly trust this project's exact root."
             )
         log.info("Project is not trusted; pinning tsserver to %s", tsdk_path)
         return {"tsserver": {"path": tsdk_path}}
