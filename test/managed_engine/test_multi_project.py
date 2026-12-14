@@ -96,6 +96,40 @@ class MultiProjectContracts(unittest.IsolatedAsyncioTestCase):
         writer_b.close()
         await asyncio.gather(restarted_writer.wait_closed(), writer_b.wait_closed())
 
+    async def test_caller_disconnect_is_not_an_upstream_failure(self) -> None:
+        _, writer, ack = await self.start("alpha", "a")
+        self.assertTrue(ack["ok"])
+        session = self.engine.sessions["a" * 32]
+        with self.assertNoLogs(managed.LOGGER, level="WARNING"):
+            writer.close()
+            await writer.wait_closed()
+            await asyncio.wait_for(session.closed.wait(), 5)
+
+    async def test_unexpected_child_exit_has_safe_diagnostic_and_fresh_session(self) -> None:
+        reader, writer, ack = await self.start("alpha", "a")
+        self.assertTrue(ack["ok"])
+        first = await self.ping(reader, writer, 1)
+        session = self.engine.sessions["a" * 32]
+        assert session.child is not None
+
+        with self.assertLogs(managed.LOGGER, level="ERROR") as captured:
+            session.child.kill()
+            await asyncio.wait_for(session.closed.wait(), 5)
+
+        diagnostic = "\n".join(captured.output)
+        self.assertIn("Serena stdio session ended abnormally: child_sigkill", diagnostic)
+        self.assertNotIn(str(self.workspace), diagnostic)
+        self.assertNotIn(str(self.state), diagnostic)
+
+        writer.close()
+        await writer.wait_closed()
+        other_reader, other_writer, recovered = await self.start("alpha", "b")
+        self.assertTrue(recovered["ok"])
+        second = await self.ping(other_reader, other_writer, 2)
+        self.assertNotEqual(first["pid"], second["pid"])
+        other_writer.close()
+        await other_writer.wait_closed()
+
     async def test_limit_rejects_third_project_without_disturbing_owners(self) -> None:
         self.engine.limit = 2
         a, b = await asyncio.gather(self.start("alpha", "a"), self.start("beta", "b"))

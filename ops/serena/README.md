@@ -51,6 +51,13 @@ the owned child-process cleanup, never the interrupted tool execution.
 A new process is admitted only after the previous group has been confirmed
 closed; persistent cleanup failures remain fenced.
 
+The private stdio bridge reports only fixed, safe failure categories when an
+upstream child exits unexpectedly or a transport pump fails. A regular caller
+close does not produce an error diagnostic. Categories distinguish SIGKILL,
+other child exits, invalid MCP framing and I/O loss; SIGKILL alone is not
+proof of an out-of-memory event. Raw child stderr, tool bodies, paths and
+credentials are never logged. Unknown-outcome tool calls are never replayed.
+
 The existing registry `projects.json` is written solely by the Rust Hand. Each
 project's private Serena HOME is preserved in the same state volume; no data
 migration, new volume, second project registry, shared secret or public

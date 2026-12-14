@@ -11,6 +11,7 @@ import argparse
 import asyncio
 import fcntl
 import json
+import logging
 import os
 import re
 import signal
@@ -29,6 +30,7 @@ MAX_MESSAGE = 16 * 1024 * 1024
 SOCKET_NAME = ".engine.sock"
 PROJECT_ID = re.compile(r"[a-z][a-z0-9_-]{0,62}\Z")
 SESSION_ID = re.compile(r"[0-9a-f]{32}\Z")
+LOGGER = logging.getLogger(__name__)
 
 
 class Rejected(Exception):
@@ -386,17 +388,47 @@ async def bridge(
     writer: asyncio.StreamWriter,
 ) -> None:
     assert child.stdin is not None and child.stdout is not None
-    pumps = [
-        asyncio.create_task(relay(reader, child.stdin)),
-        asyncio.create_task(relay(child.stdout, writer)),
-    ]
+    to_child = asyncio.create_task(relay(reader, child.stdin))
+    to_caller = asyncio.create_task(relay(child.stdout, writer))
     try:
-        # Either direction closing invalidates the session. No replay.
-        await asyncio.wait(pumps, return_when=asyncio.FIRST_COMPLETED)
+        # Either transport closing ends this session; no replay is permitted.
+        finished, _ = await asyncio.wait((to_child, to_caller), return_when=asyncio.FIRST_COMPLETED)
+        caller_closed = to_child in finished and not to_child.cancelled() and to_child.exception() is None
+        if caller_closed:
+            return
+
+        if to_caller in finished and not to_caller.cancelled():
+            failure = to_caller.exception()
+            if isinstance(failure, ValueError):
+                reason = "invalid_upstream_frame"
+            elif failure is not None:
+                reason = "caller_output_io"
+            else:
+                # The child may have exited just before its pipe reached EOF.
+                with suppress(TimeoutError):
+                    await asyncio.wait_for(child.wait(), 0.2)
+                code = child.returncode
+                if code == -signal.SIGKILL:
+                    reason = "child_sigkill"
+                elif code is None:
+                    reason = "child_output_eof"
+                elif code < 0:
+                    reason = "child_signaled"
+                elif code > 0:
+                    reason = "child_nonzero_exit"
+                else:
+                    reason = "child_clean_exit"
+            LOGGER.error("Serena stdio session ended abnormally: %s", reason)
+        elif to_child in finished and not to_child.cancelled():
+            failure = to_child.exception()
+            if isinstance(failure, ValueError):
+                LOGGER.warning("Serena stdio session rejected invalid caller frame")
+            elif failure is not None:
+                LOGGER.error("Serena stdio session lost child input transport")
     finally:
-        for pump in pumps:
-            pump.cancel()
-        await asyncio.gather(*pumps, return_exceptions=True)
+        to_child.cancel()
+        to_caller.cancel()
+        await asyncio.gather(to_child, to_caller, return_exceptions=True)
 
 
 async def relay(reader: asyncio.StreamReader, writer: asyncio.StreamWriter) -> None:
