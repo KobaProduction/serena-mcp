@@ -20,7 +20,7 @@ import struct
 import tempfile
 import uuid
 from contextlib import suppress
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from pathlib import Path
 from typing import cast
 
@@ -77,7 +77,9 @@ class Session:
     project_id: str
     folder: Path | None
     closed: asyncio.Event
+    child: asyncio.subprocess.Process | None = None
     cleanup_failed: bool = False
+    cleanup_lock: asyncio.Lock = field(default_factory=asyncio.Lock)
 
 
 class Engine:
@@ -131,6 +133,20 @@ class Engine:
         session = Session(pid, folder, asyncio.Event())
         self.sessions[sid] = session
         return sid, session
+
+    async def recover_closed_project(self, project_id: str) -> None:
+        stale = next(
+            ((sid, session) for sid, session in self.sessions.items() if session.project_id == project_id),
+            None,
+        )
+        if stale is None:
+            return
+
+        sid, session = stale
+        if session.closed.is_set() and session.cleanup_failed:
+            await self.cleanup(sid, session, session.child)
+            if self.sessions.get(sid) is session:
+                raise RuntimeError("engine cleanup failed")
 
     def launch_args(self, session: Session) -> tuple[list[str], dict[str, str]]:
         home = self.state / session.project_id
@@ -188,6 +204,7 @@ class Engine:
             return await asyncio.shield(pending)
         except asyncio.CancelledError:
             child = await pending
+            session.child = child
             await terminate(child)
             raise
 
@@ -197,17 +214,31 @@ class Engine:
         session: Session,
         child: asyncio.subprocess.Process | None,
     ) -> None:
-        try:
-            if child is not None:
-                await terminate(child)
-        except (OSError, TimeoutError):
-            # A failed cleanup fences this project. A later request cannot
-            # reopen it while an earlier process may still own its files.
-            session.cleanup_failed = True
-        else:
-            self.sessions.pop(sid, None)
-        finally:
-            session.closed.set()
+        async with session.cleanup_lock:
+            if self.sessions.get(sid) is not session:
+                return
+
+            child = child if child is not None else session.child
+            if session.cleanup_failed and child is None:
+                raise RuntimeError("engine cleanup handle unavailable")
+
+            try:
+                if child is not None:
+                    await terminate(child)
+            except asyncio.CancelledError:
+                session.cleanup_failed = True
+                raise
+            except (OSError, TimeoutError):
+                session.cleanup_failed = True
+            except Exception:
+                session.cleanup_failed = True
+                raise
+            else:
+                session.cleanup_failed = False
+                session.child = None
+                self.sessions.pop(sid, None)
+            finally:
+                session.closed.set()
 
     async def start_session(
         self,
@@ -215,10 +246,19 @@ class Engine:
         reader: asyncio.StreamReader,
         writer: asyncio.StreamWriter,
     ) -> None:
+        if set(request) != {"v", "op", "session", "project"}:
+            raise Rejected("invalid_request")
+        sid = request["session"]
+        if not isinstance(sid, str) or not SESSION_ID.fullmatch(sid):
+            raise Rejected("invalid_request")
+
+        project_id, _ = self.project(request["project"])
+        await self.recover_closed_project(project_id)
         sid, session = self.admit(request)
         child: asyncio.subprocess.Process | None = None
         try:
             child = await self.spawn(session)
+            session.child = child
             await reply(writer, {"ok": True, "instance": self.instance})
             # After admission the connection contains only upstream MCP frames.
             # Do not send control errors or retry an operation on this stream.
@@ -244,7 +284,9 @@ class Engine:
             if current is not None:
                 await asyncio.wait_for(current.closed.wait(), 10)
                 if current.cleanup_failed:
-                    raise RuntimeError("engine cleanup failed")
+                    await self.cleanup(waiting, current, current.child)
+                    if self.sessions.get(waiting) is current:
+                        raise RuntimeError("engine cleanup failed")
             await reply(writer, {"ok": True})
         elif operation == "start":
             await self.start_session(request, reader, writer)

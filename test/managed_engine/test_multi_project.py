@@ -109,6 +109,104 @@ class MultiProjectContracts(unittest.IsolatedAsyncioTestCase):
         b[1].close()
         await asyncio.gather(a[1].wait_closed(), b[1].wait_closed())
 
+    async def test_cleanup_failure_is_retried_by_wait_before_project_reuse(self) -> None:
+        reader, writer, ack = await self.start("alpha", "a")
+        self.assertTrue(ack["ok"])
+        first = await self.ping(reader, writer, 1)
+        original = managed.terminate
+        attempts = 0
+
+        async def fail_once(child):
+            nonlocal attempts
+            attempts += 1
+            if attempts == 1:
+                raise TimeoutError("transient cleanup failure")
+            await original(child)
+
+        with mock.patch.object(managed, "terminate", side_effect=fail_once):
+            writer.close()
+            await writer.wait_closed()
+            wait_reader, wait_writer = await asyncio.open_unix_connection(self.state / managed.SOCKET_NAME)
+            wait_writer.write(json.dumps({"v": 1, "op": "wait", "session": "a" * 32}).encode() + b"\n")
+            await wait_writer.drain()
+            self.assertEqual(
+                json.loads(await asyncio.wait_for(wait_reader.readline(), 5)),
+                {"ok": True},
+            )
+            wait_writer.close()
+            await wait_writer.wait_closed()
+
+            restarted_reader, restarted_writer, restarted_ack = await self.start("alpha", "b")
+            self.assertTrue(restarted_ack["ok"])
+            restarted = await self.ping(restarted_reader, restarted_writer, 2)
+            self.assertNotEqual(restarted["pid"], first["pid"])
+            restarted_writer.close()
+            await restarted_writer.wait_closed()
+
+    async def test_new_start_recovers_closed_session_after_hand_restart(self) -> None:
+        reader, writer, ack = await self.start("alpha", "a")
+        self.assertTrue(ack["ok"])
+        first = await self.ping(reader, writer, 1)
+        original = managed.terminate
+        attempts = 0
+
+        async def fail_twice(child):
+            nonlocal attempts
+            attempts += 1
+            if attempts <= 2:
+                raise TimeoutError("transient cleanup failure")
+            await original(child)
+
+        with mock.patch.object(managed, "terminate", side_effect=fail_twice):
+            writer.close()
+            await writer.wait_closed()
+            wait_reader, wait_writer = await asyncio.open_unix_connection(self.state / managed.SOCKET_NAME)
+            wait_writer.write(json.dumps({"v": 1, "op": "wait", "session": "a" * 32}).encode() + b"\n")
+            await wait_writer.drain()
+            self.assertEqual(
+                json.loads(await asyncio.wait_for(wait_reader.readline(), 5)),
+                {"ok": False, "reason": "engine_failure"},
+            )
+            wait_writer.close()
+            await wait_writer.wait_closed()
+
+            restarted_reader, restarted_writer, restarted_ack = await self.start("alpha", "b")
+            self.assertTrue(restarted_ack["ok"])
+            restarted = await self.ping(restarted_reader, restarted_writer, 2)
+            self.assertNotEqual(restarted["pid"], first["pid"])
+            restarted_writer.close()
+            await restarted_writer.wait_closed()
+
+    async def test_persistent_cleanup_failure_fences_project_until_recovered(self) -> None:
+        reader, writer, ack = await self.start("alpha", "a")
+        self.assertTrue(ack["ok"])
+        first = await self.ping(reader, writer, 1)
+        writer.close()
+
+        with mock.patch.object(managed, "terminate", side_effect=TimeoutError("cleanup not confirmed")):
+            await writer.wait_closed()
+            wait_reader, wait_writer = await asyncio.open_unix_connection(self.state / managed.SOCKET_NAME)
+            wait_writer.write(json.dumps({"v": 1, "op": "wait", "session": "a" * 32}).encode() + b"\n")
+            await wait_writer.drain()
+            self.assertEqual(
+                json.loads(await asyncio.wait_for(wait_reader.readline(), 5)),
+                {"ok": False, "reason": "engine_failure"},
+            )
+            wait_writer.close()
+            await wait_writer.wait_closed()
+
+            _, denied_writer, rejected = await self.start("alpha", "b")
+            self.assertEqual(rejected, {"ok": False, "reason": "engine_failure"})
+            denied_writer.close()
+            await denied_writer.wait_closed()
+
+        new_reader, new_writer, recovered = await self.start("alpha", "c")
+        self.assertTrue(recovered["ok"])
+        second = await self.ping(new_reader, new_writer, 2)
+        self.assertNotEqual(first["pid"], second["pid"])
+        new_writer.close()
+        await new_writer.wait_closed()
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -44,6 +44,13 @@ version mismatch fails closed instead of loading the worktree's own
 `node_modules`. The root-owned toolchain survives project-cache resets;
 Serena's private language-server state is not a second toolchain inventory.
 
+If a session's child process group cannot be confirmed terminated, the
+provider keeps its session identity and rejects reuse of the affected project.
+The private `wait` operation and a later independent `start` may repeat only
+the owned child-process cleanup, never the interrupted tool execution.
+A new process is admitted only after the previous group has been confirmed
+closed; persistent cleanup failures remain fenced.
+
 The existing registry `projects.json` is written solely by the Rust Hand. Each
 project's private Serena HOME is preserved in the same state volume; no data
 migration, new volume, second project registry, shared secret or public
