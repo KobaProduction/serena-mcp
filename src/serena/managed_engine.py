@@ -20,6 +20,7 @@ import stat
 import struct
 import tempfile
 import uuid
+from collections.abc import Mapping
 from contextlib import suppress
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -41,6 +42,104 @@ EVENTS = {
     for language in LANGUAGES
     for reason in REASONS
 } | {b"tool_failure reason=rejected", b"tool_failure reason=unclassified"}
+
+
+_FLAG = "SERENA_ENGINE_EXIT_DIAGNOSTICS"
+_CGROUP_DIR = Path("/sys/fs/cgroup")
+_EVENTS = _CGROUP_DIR / "memory.events.local"
+_PROC = Path("/proc")
+_MOUNT_LIMIT = 32768
+_COUNTER_LIMIT = 1024
+_UNAVAILABLE = "unavailable"
+
+
+def _read_bounded(path: Path, limit: int) -> bytes:
+    with path.open("rb") as source:
+        data = source.read(limit + 1)
+    if len(data) > limit:
+        raise ValueError("unexpected procfs size")
+    return data
+
+
+def _private_unified_root() -> bool:
+    if _read_bounded(_PROC / "self/cgroup", 128) != b"0::/\n":
+        return False
+    matches = []
+    for line in _read_bounded(_PROC / "self/mountinfo", _MOUNT_LIMIT).splitlines():
+        left, separator, right = line.partition(b" - ")
+        fields = left.split()
+        if separator and len(fields) >= 5 and fields[4] == b"/sys/fs/cgroup":
+            matches.append(right.split()[:1])
+    return matches == [[b"cgroup2"]]
+
+
+def _oom_kill(data: bytes) -> int | None:
+    if len(data) > _COUNTER_LIMIT:
+        return None
+    entries = []
+    for line in data.splitlines():
+        fields = line.split()
+        if fields[:1] == [b"oom_kill"]:
+            entries.append(fields[1:])
+    if len(entries) != 1 or len(entries[0]) != 1:
+        return None
+    [value] = entries[0]
+    return int(value) if 0 < len(value) <= 20 and value.isdigit() else None
+
+
+class ChildOOMProbe:
+    """The counter is local to a group, not a way to identify a killed PID."""
+
+    def __init__(self) -> None:
+        self._fd: int | None = None
+        self._baseline: int | None = None
+        self._initial_membership = False
+
+    @classmethod
+    def from_env(cls, env: Mapping[str, str]) -> ChildOOMProbe | None:
+        if env.get(_FLAG) != "1":
+            return None
+        probe = cls()
+        try:
+            if _private_unified_root():
+                probe._fd = os.open(_EVENTS, os.O_RDONLY | os.O_CLOEXEC | os.O_NOFOLLOW)
+                probe._baseline = probe._sample()
+        except (OSError, ValueError):
+            probe.close()
+        return probe
+
+    def observe_initial_child(self, pid: int, already_exited: bool) -> None:
+        if self._baseline is None or already_exited or not isinstance(pid, int) or pid <= 0:
+            return
+        try:
+            self._initial_membership = _read_bounded(_PROC / str(pid) / "cgroup", 128) == b"0::/\n"
+        except (OSError, ValueError):
+            self._initial_membership = False
+
+    def _sample(self) -> int | None:
+        if self._fd is None:
+            return None
+        return _oom_kill(os.pread(self._fd, _COUNTER_LIMIT + 1, 0))
+
+    def evidence(self) -> str:
+        # Never inspect a reaped PID. Comparison uses the same open local cgroup file.
+        if self._baseline is None or not self._initial_membership:
+            return _UNAVAILABLE
+        try:
+            current = self._sample()
+        except (OSError, ValueError):
+            return _UNAVAILABLE
+        if current is None or current < self._baseline:
+            return _UNAVAILABLE
+        if current > self._baseline:
+            return "initial_cgroup_local_oom_kill_counter_increased"
+        return "initial_cgroup_local_oom_kill_counter_unchanged"
+
+    def close(self) -> None:
+        fd, self._fd = self._fd, None
+        if fd is not None:
+            with suppress(OSError):
+                os.close(fd)
 
 
 def emit_managed_diagnostic(event: str) -> None:
@@ -122,6 +221,7 @@ class Session:
     child: asyncio.subprocess.Process | None = None
     cleanup_failed: bool = False
     cleanup_lock: asyncio.Lock = field(default_factory=asyncio.Lock)
+    diagnostic_correlation: str | None = None
 
 
 class Engine:
@@ -248,7 +348,7 @@ class Engine:
         except asyncio.CancelledError:
             child = await pending
             session.child = child
-            await terminate(child)
+            await terminate_for_session(child, session)
             raise
 
     async def cleanup(
@@ -267,7 +367,7 @@ class Engine:
 
             try:
                 if child is not None:
-                    await terminate(child)
+                    await terminate_for_session(child, session)
             except asyncio.CancelledError:
                 session.cleanup_failed = True
                 raise
@@ -300,20 +400,30 @@ class Engine:
         sid, session = self.admit(request)
         child: asyncio.subprocess.Process | None = None
         correlation = uuid.uuid4().hex[:12]
+        probe: ChildOOMProbe | None = None
         try:
+            probe = ChildOOMProbe.from_env(os.environ)
+            if probe is not None:
+                session.diagnostic_correlation = correlation
             try:
                 child = await self.spawn(session)
             except (OSError, RuntimeError, TimeoutError) as error:
                 LOGGER.warning("Serena child startup failed correlation=%s reason=%s", correlation, diagnostic_reason(error))
                 raise
             session.child = child
+            if probe is not None:
+                probe.observe_initial_child(child.pid, child.returncode is not None)
             await reply(writer, {"ok": True, "instance": self.instance})
             # After admission the connection contains only upstream MCP frames.
             # Do not send control errors or retry an operation on this stream.
             with suppress(OSError, ValueError, TimeoutError):
-                await bridge(child, reader, writer, correlation)
+                await bridge(child, reader, writer, correlation, probe)
         finally:
-            await self.cleanup(sid, session, child)
+            try:
+                if probe is not None:
+                    probe.close()
+            finally:
+                await self.cleanup(sid, session, child)
 
     async def dispatch(
         self,
@@ -420,9 +530,24 @@ async def read_header(reader: asyncio.StreamReader) -> dict[str, object]:
     raise Rejected("invalid_request")
 
 
-async def terminate(child: asyncio.subprocess.Process) -> None:
-    with suppress(ProcessLookupError):
+async def terminate_for_session(child: asyncio.subprocess.Process, session: Session) -> None:
+    if session.diagnostic_correlation is None:
+        await terminate(child)
+    else:
+        await terminate(child, correlation=session.diagnostic_correlation)
+
+
+async def terminate(child: asyncio.subprocess.Process, *, correlation: str | None = None) -> None:
+    if correlation is not None:
+        LOGGER.warning("Serena supervisor signal correlation=%s action=sigkill_requested", correlation)
+    try:
         os.killpg(child.pid, signal.SIGKILL)
+    except ProcessLookupError:
+        if correlation is not None:
+            LOGGER.warning("Serena supervisor signal correlation=%s action=process_group_absent", correlation)
+    else:
+        if correlation is not None:
+            LOGGER.warning("Serena supervisor signal correlation=%s action=sigkill_syscall_accepted", correlation)
     if child.stdin is not None:
         child.stdin.close()
     await asyncio.wait_for(child.wait(), 5)
@@ -433,6 +558,7 @@ async def bridge(
     reader: asyncio.StreamReader,
     writer: asyncio.StreamWriter,
     correlation: str,
+    probe: ChildOOMProbe | None = None,
 ) -> None:
     assert child.stdin is not None and child.stdout is not None and child.stderr is not None
     diagnostics = asyncio.create_task(drain_diagnostics(child.stderr, correlation))
@@ -458,6 +584,8 @@ async def bridge(
                 code = child.returncode
                 if code == -signal.SIGKILL:
                     reason = "child_sigkill"
+                    if probe is not None:
+                        LOGGER.warning("Serena child exit evidence correlation=%s memory=%s", correlation, probe.evidence())
                 elif code is None:
                     reason = "child_output_eof"
                 elif code < 0:
