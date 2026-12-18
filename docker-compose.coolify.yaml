@@ -35,7 +35,6 @@ services:
       options:
         max-size: "10m"
         max-file: "3"
-    mem_limit: "${SERENA_MEMORY_LIMIT:-3g}"
     networks:
       - default
     restart: unless-stopped
