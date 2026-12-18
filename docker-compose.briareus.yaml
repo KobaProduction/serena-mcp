@@ -5,6 +5,11 @@ services:
       context: .
       dockerfile: Dockerfile.briareus
     init: true
+    logging:
+      driver: json-file
+      options:
+        max-size: "10m"
+        max-file: "3"
     mem_limit: ${SERENA_MEMORY_LIMIT:-3g}
     restart: unless-stopped
     stop_grace_period: 35s

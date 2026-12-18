@@ -11,6 +11,7 @@ from typing import TYPE_CHECKING
 from sensai.util.logging import LogTime
 
 from serena.config.serena_config import ProjectConfig, SerenaPaths
+from serena.managed_engine import LANGUAGES, diagnostic_reason, emit_managed_diagnostic
 from solidlsp import SolidLanguageServer
 from solidlsp.ls_config import LanguageServerConfig, LanguageServerIdLike
 from solidlsp.lsp_protocol_handler.lsp_types import DidChangeWatchedFilesParams, FileChangeType, FileEvent
@@ -137,6 +138,10 @@ class LanguageServerManager:
                         if not self.language_server.is_running():
                             raise RuntimeError(f"Failed to start the language server {self.ls_id.get_key()}")
                 except Exception as e:
+                    language = self.ls_id.get_key()
+                    if language not in LANGUAGES:
+                        language = "other"
+                    emit_managed_diagnostic(f"lsp_start_failure language={language} reason={diagnostic_reason(e)}")
                     log.error(f"Error starting language server {self.ls_id.get_key()}: {e}", exc_info=e)
                     self.exception = e
 

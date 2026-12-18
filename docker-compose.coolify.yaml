@@ -29,6 +29,11 @@ services:
       timeout: 3s
     image: "koba-serena-mcp:local"
     init: true
+    logging:
+      driver: json-file
+      options:
+        max-size: "10m"
+        max-file: "3"
     mem_limit: "${SERENA_MEMORY_LIMIT:-3g}"
     networks:
       - default

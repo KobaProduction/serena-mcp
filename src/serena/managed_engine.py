@@ -33,6 +33,46 @@ SESSION_ID = re.compile(r"[0-9a-f]{32}\Z")
 LOGGER = logging.getLogger(__name__)
 
 
+PREFIX = b"SERENA_MANAGED_EVENT "
+LANGUAGES = {"python", "rust", "typescript", "javascript", "go", "java", "other"}
+REASONS = {"missing_executable", "permission", "timeout", "process_exit", "os_error", "unclassified"}
+EVENTS = {
+    f"lsp_start_failure language={language} reason={reason}".encode()
+    for language in LANGUAGES
+    for reason in REASONS
+} | {b"tool_failure reason=rejected", b"tool_failure reason=unclassified"}
+
+
+def emit_managed_diagnostic(event: str) -> None:
+    if os.environ.get("SERENA_MANAGED_DIAGNOSTICS") != "1":
+        return
+    encoded = event.encode()
+    if encoded in EVENTS:
+        try:
+            os.write(2, PREFIX + encoded + b"\n")
+        except OSError:
+            pass
+
+
+def diagnostic_reason(error: Exception) -> str:
+    current: BaseException | None = error
+    for _ in range(4):
+        if current is None:
+            break
+        if isinstance(current, FileNotFoundError):
+            return "missing_executable"
+        if isinstance(current, PermissionError):
+            return "permission"
+        if isinstance(current, TimeoutError):
+            return "timeout"
+        if isinstance(current, ChildProcessError):
+            return "process_exit"
+        if isinstance(current, OSError):
+            return "os_error"
+        current = current.__cause__ or (None if current.__suppress_context__ else current.__context__)
+    return "unclassified"
+
+
 class Rejected(Exception):
     """Fixed, safe pre-dispatch rejection code."""
 
@@ -183,6 +223,7 @@ class Engine:
             "LANG": "C.UTF-8",
             "PYTHONDONTWRITEBYTECODE": "1",
             "PYTHONUNBUFFERED": "1",
+            "SERENA_MANAGED_DIAGNOSTICS": "1",
         }
         return args, env
 
@@ -197,7 +238,7 @@ class Engine:
                 env=env,
                 stdin=asyncio.subprocess.PIPE,
                 stdout=asyncio.subprocess.PIPE,
-                stderr=asyncio.subprocess.DEVNULL,
+                stderr=asyncio.subprocess.PIPE,
                 start_new_session=True,
                 limit=MAX_MESSAGE + 1,
             )
@@ -258,14 +299,19 @@ class Engine:
         await self.recover_closed_project(project_id)
         sid, session = self.admit(request)
         child: asyncio.subprocess.Process | None = None
+        correlation = uuid.uuid4().hex[:12]
         try:
-            child = await self.spawn(session)
+            try:
+                child = await self.spawn(session)
+            except (OSError, RuntimeError, TimeoutError) as error:
+                LOGGER.warning("Serena child startup failed correlation=%s reason=%s", correlation, diagnostic_reason(error))
+                raise
             session.child = child
             await reply(writer, {"ok": True, "instance": self.instance})
             # After admission the connection contains only upstream MCP frames.
             # Do not send control errors or retry an operation on this stream.
             with suppress(OSError, ValueError, TimeoutError):
-                await bridge(child, reader, writer)
+                await bridge(child, reader, writer, correlation)
         finally:
             await self.cleanup(sid, session, child)
 
@@ -386,8 +432,10 @@ async def bridge(
     child: asyncio.subprocess.Process,
     reader: asyncio.StreamReader,
     writer: asyncio.StreamWriter,
+    correlation: str,
 ) -> None:
-    assert child.stdin is not None and child.stdout is not None
+    assert child.stdin is not None and child.stdout is not None and child.stderr is not None
+    diagnostics = asyncio.create_task(drain_diagnostics(child.stderr, correlation))
     to_child = asyncio.create_task(relay(reader, child.stdin))
     to_caller = asyncio.create_task(relay(child.stdout, writer))
     try:
@@ -418,7 +466,7 @@ async def bridge(
                     reason = "child_nonzero_exit"
                 else:
                     reason = "child_clean_exit"
-            LOGGER.error("Serena stdio session ended abnormally: %s", reason)
+            LOGGER.error("Serena stdio session ended abnormally: %s correlation=%s", reason, correlation)
         elif to_child in finished and not to_child.cancelled():
             failure = to_child.exception()
             if isinstance(failure, ValueError):
@@ -429,6 +477,29 @@ async def bridge(
         to_child.cancel()
         to_caller.cancel()
         await asyncio.gather(to_child, to_caller, return_exceptions=True)
+        with suppress(TimeoutError):
+            await asyncio.wait_for(diagnostics, 0.1)
+
+
+async def drain_diagnostics(reader: asyncio.StreamReader, correlation: str) -> None:
+    pending = b""
+    oversized = False
+    emitted = 0
+    while chunk := await reader.read(4096):
+        parts = chunk.split(b"\n")
+        for part in parts[:-1]:
+            line = pending + part
+            if not oversized and len(line) <= 128 and line.startswith(PREFIX):
+                event = line[len(PREFIX) :]
+                if event in EVENTS and emitted < 16:
+                    LOGGER.warning("Serena diagnostic correlation=%s %s", correlation, event.decode("ascii"))
+                    emitted += 1
+            pending = b""
+            oversized = False
+        pending += parts[-1]
+        if len(pending) > 128:
+            pending = b""
+            oversized = True
 
 
 async def relay(reader: asyncio.StreamReader, writer: asyncio.StreamWriter) -> None:
@@ -474,6 +545,7 @@ def build_engine(state: Path, command: Path) -> Engine:
 
 
 async def main() -> None:
+    logging.basicConfig(level=logging.WARNING)
     parser = argparse.ArgumentParser()
     parser.add_argument("--check", action="store_true")
     # Operator-controlled executable, never supplied by a Hand request.

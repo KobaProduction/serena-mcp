@@ -96,6 +96,22 @@ class MultiProjectContracts(unittest.IsolatedAsyncioTestCase):
         writer_b.close()
         await asyncio.gather(restarted_writer.wait_closed(), writer_b.wait_closed())
 
+    async def test_child_failure_logs_classification_but_preserves_the_mcp_error(self) -> None:
+        reader, writer, ack = await self.start("alpha", "a")
+        self.assertTrue(ack["ok"])
+        session = self.engine.sessions["a" * 32]
+        request = {"jsonrpc": "2.0", "id": 7, "method": "fixture_startup_failure"}
+        message = {"jsonrpc": "2.0", "id": 7, "error": {"code": -32603, "message": "fixture failure"}}
+        with self.assertLogs(managed.LOGGER, level="WARNING") as captured:
+            writer.write(json.dumps(request).encode() + b"\n")
+            await writer.drain()
+            self.assertEqual(json.loads(await asyncio.wait_for(reader.readline(), 5)), message)
+            writer.close()
+            await writer.wait_closed()
+            await asyncio.wait_for(session.closed.wait(), 5)
+        self.assertEqual(len(captured.output), 1)
+        self.assertRegex(captured.output[0], r"correlation=[0-9a-f]{12} lsp_start_failure language=python reason=missing_executable$")
+
     async def test_caller_disconnect_is_not_an_upstream_failure(self) -> None:
         _, writer, ack = await self.start("alpha", "a")
         self.assertTrue(ack["ok"])

@@ -52,6 +52,21 @@ class EngineContracts(unittest.IsolatedAsyncioTestCase):
             writer.close()
             await writer.wait_closed()
 
+    async def test_diagnostics_keep_only_bounded_classified_events(self) -> None:
+        stream = asyncio.StreamReader()
+        valid = b"SERENA_MANAGED_EVENT lsp_start_failure language=python reason=missing_executable\n"
+        stream.feed_data(b"raw trace: /private/example auth=sentinel\n")
+        stream.feed_data(b"x" * 8192 + valid)
+        stream.feed_data(valid[:20])
+        stream.feed_data(valid[20:] + valid * 20)
+        stream.feed_data(b"SERENA_MANAGED_EVENT tool_failure reason=sentinel\n")
+        stream.feed_eof()
+        with self.assertLogs(supervisor.LOGGER, level="WARNING") as logs:
+            await supervisor.drain_diagnostics(stream, "test-correlation")
+        self.assertEqual(len(logs.output), 16)
+        for entry in logs.output:
+            self.assertTrue(entry.endswith("correlation=test-correlation lsp_start_failure language=python reason=missing_executable"))
+
     async def test_health_socket_and_single_owner(self) -> None:
         path = self.state / supervisor.SOCKET_NAME
         self.assertEqual(stat.S_IMODE(path.stat().st_mode), 0o600)

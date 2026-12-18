@@ -31,6 +31,7 @@ from serena.config.context_mode import SerenaAgentContext
 from serena.config.serena_config import AgentInterface, ModeSelectionDefinition, SerenaConfig
 from serena.constants import DEFAULT_CONTEXT, SERENA_LOG_FORMAT
 from serena.language_backend import LanguageBackend
+from serena.managed_engine import emit_managed_diagnostic
 from serena.tools import Tool, ToolCallError
 from serena.util.exception import show_fatal_exception_safe
 from serena.util.logging import MemoryLogHandler
@@ -131,7 +132,11 @@ class SerenaFastMCPTool(FastMCPTool):
             try:
                 return tool.apply_ex(log_call=True, catch_exceptions=False, **kwargs)
             except ToolCallError as e:
+                emit_managed_diagnostic("tool_failure reason=rejected")
                 raise ToolError(e.get_error_message()) from e
+            except Exception:
+                emit_managed_diagnostic("tool_failure reason=unclassified")
+                raise
 
         # Generate human-readable title from snake_case tool name
         tool_title = " ".join(word.capitalize() for word in func_name.split("_"))
