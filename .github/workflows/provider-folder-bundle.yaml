@@ -1,0 +1,53 @@
+name: Serena provider folder bundle
+
+on:
+  push:
+    branches: [quality-candidates/serena-folder-bundle]
+  pull_request:
+    branches: [main]
+    paths:
+      - deploy/briareus/**
+      - ops/provider-release/**
+      - ops/serena/**
+      - src/**
+      - Dockerfile.briareus
+      - Dockerfile.briareus.dockerignore
+      - docker-compose.coolify.yaml
+      - pyproject.toml
+      - uv.lock
+      - README.md
+      - LICENSE
+      - LICENSES/**
+      - .github/workflows/provider-folder-bundle.yaml
+
+permissions:
+  contents: read
+
+jobs:
+  verify:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+
+      - name: Verify the exact versioned image inputs
+        run: |
+          python3 ops/provider-release/serena_bundle.py
+          python3 -m unittest discover -s ops/provider-release -p 'test_serena_bundle.py'
+
+      - name: Compare resolved Compose without starting services
+        env:
+          SERENA_STATE_VOLUME: fixture-serena-state
+          DEPLOYMENT_ENVIRONMENT: fixture
+        run: |
+          docker compose -p provider-folder-check -f docker-compose.coolify.yaml config --format json >"$RUNNER_TEMP/serena-old.json"
+          docker compose -p provider-folder-check -f deploy/briareus/docker-compose.coolify.yaml config --format json >"$RUNNER_TEMP/serena-new.json"
+          python3 ops/provider-release/serena_bundle.py --compare-compose "$RUNNER_TEMP/serena-old.json" "$RUNNER_TEMP/serena-new.json"
+
+      - name: Build and inspect the provider image without starting or publishing it
+        run: |
+          docker build --file deploy/briareus/Dockerfile --tag provider-folder-check:local .
+          test "$(docker image inspect --format '{{.Config.User}}' provider-folder-check:local)" = '1000:1000'
+          test "$(docker image inspect --format '{{json .Config.Entrypoint}}' provider-folder-check:local)" = '["/opt/serena/.venv/bin/python","-m","serena.managed_engine"]'
